@@ -128,7 +128,7 @@ async def async_setup_entry(
         import logging
         logging.getLogger(__name__).warning(
             "Geen containerpark quota gevonden in data. "
-            "Controleer of de API bereikbaar is: /api-proxy/recyclagepark/quotum/fracties"
+            "Controleer of account-login/MFA gelukt is (/api/v2/recyclagepark/quotum/fracties)."
         )
 
 

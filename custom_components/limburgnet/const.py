@@ -9,6 +9,13 @@ LOGIN_PAGE = f"{BASE_URL}/inloggen"
 API_V2 = f"{BASE_URL}/api/v2"
 LOGIN_VALIDATE = f"{API_V2}/account/wachtwoord-validate"
 LOGIN_MFA_VALIDATE = f"{API_V2}/account/mfa-validate"
+LOGIN_SWITCH_WEBID = f"{API_V2}/account/switch-webid"
+SESSION_PROBE_URL = f"{API_V2}/account/user-info"
+
+# Persistent notification / service for e-mail MFA
+MFA_NOTIFICATION_ID = "limburgnet_mfa_required"
+SERVICE_SUBMIT_MFA = "submit_mfa_code"
+ATTR_MFA_CODE = "code"
 
 # Public calendar still served via the legacy api-proxy prefix.
 API_PROXY = f"{BASE_URL}/api-proxy"

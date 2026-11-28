@@ -1,0 +1,14 @@
+submit_mfa_code:
+  name: MFA-code indienen
+  description: >-
+    Dien de 6-cijferige Limburg.net MFA-code in die je per e-mail ontvangt.
+    Daarna blijven account-sensors (gewichten, saldo, quota) werken via de
+    opgeslagen sessie tot die verloopt.
+  fields:
+    code:
+      name: MFA-code
+      description: Code uit de Limburg.net e-mail
+      required: true
+      example: "123456"
+      selector:
+        text:

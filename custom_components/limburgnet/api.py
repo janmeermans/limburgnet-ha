@@ -16,7 +16,9 @@ from .const import (
     KALENDER_MONTHS_AHEAD,
     KOHIER_ARTIKEL_URL,
     LEDIGINGEN_URL_TEMPLATE,
+    LOGIN_MFA_VALIDATE,
     LOGIN_PAGE,
+    LOGIN_SWITCH_WEBID,
     LOGIN_VALIDATE,
     OPHALING_OVERZICHT_URL,
     OPENSTAAND_URL,
@@ -26,6 +28,7 @@ from .const import (
     SALDO_BEWEGINGEN_JAAR_URL,
     SALDO_BEWEGINGEN_URL,
     SALDO_TIMELINE_URL,
+    SESSION_PROBE_URL,
     SLIMME_SORTEERPUNTEN_ACTIES_URL,
     SLIMME_SORTEERPUNTEN_HISTORIEK_URL,
     SLIMME_SORTEERPUNTEN_USER_URL,
@@ -33,6 +36,26 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class MfaRequiredError(ValueError):
+    """Password ok, but Limburg.net wants the e-mail MFA code."""
+
+    def __init__(
+        self,
+        web_id,
+        token: str,
+        mfa_info: str = "",
+        calendar: dict | None = None,
+    ) -> None:
+        self.web_id = web_id
+        self.token = token
+        self.mfa_info = mfa_info or ""
+        self.calendar = calendar
+        super().__init__(
+            "Limburg.net vraagt een MFA-code per e-mail. "
+            "Roep de service limburgnet.submit_mfa_code aan met de code."
+        )
 
 
 def _api_headers(referer: str) -> dict:
@@ -71,6 +94,31 @@ class LimburgNetAPI:
     def __init__(self, username: str, password: str) -> None:
         self._username = username
         self._password = password
+        self._cookie_jar: list[dict] = []
+        self._last_session: requests.Session | None = None
+
+    def load_cookies(self, cookies: list[dict] | None) -> None:
+        """Restore previously persisted session cookies."""
+        self._cookie_jar = list(cookies or [])
+
+    def export_cookies(self) -> list[dict]:
+        """Export cookies from the last authenticated session."""
+        if self._last_session is None:
+            return list(self._cookie_jar)
+        exported: list[dict] = []
+        for cookie in self._last_session.cookies:
+            exported.append(
+                {
+                    "name": cookie.name,
+                    "value": cookie.value,
+                    "domain": cookie.domain,
+                    "path": cookie.path,
+                    "secure": bool(cookie.secure),
+                    "rest": {"HttpOnly": bool(cookie.has_nonstandard_attr("HttpOnly"))},
+                }
+            )
+        self._cookie_jar = exported
+        return exported
 
     def haal_alle_data_op(self, calendar_config: dict | None = None) -> dict:
         """Login en haal alle gekende account-data op.
@@ -111,6 +159,10 @@ class LimburgNetAPI:
 
         try:
             session = self._login()
+        except MfaRequiredError as err:
+            # Attach already-fetched calendar so the coordinator can keep planning online.
+            err.calendar = resultaat.get("kalender")
+            raise
         except ValueError:
             # Propagate auth errors when there is also no calendar data.
             if not resultaat.get("kalender"):
@@ -332,15 +384,125 @@ class LimburgNetAPI:
             raise ValueError("Niet ingelogd of sessie verlopen (Forwarding failed)")
         return data
 
-    def _login(self) -> requests.Session:
-        """Log in via /api/v2/account/wachtwoord-validate (cookie session)."""
+    def _new_session(self) -> requests.Session:
         session = requests.Session()
-        session.headers.update({
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Accept-Encoding": "gzip, deflate, br, zstd",
-        })
+        session.headers.update(
+            {
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Accept-Encoding": "gzip, deflate, br, zstd",
+            }
+        )
+        return session
+
+    def _apply_cookie_jar(self, session: requests.Session, cookies: list[dict]) -> None:
+        for item in cookies:
+            if not isinstance(item, dict) or not item.get("name") or item.get("value") is None:
+                continue
+            session.cookies.set(
+                item["name"],
+                item["value"],
+                domain=item.get("domain") or "limburg.net",
+                path=item.get("path") or "/",
+                secure=bool(item.get("secure", True)),
+            )
+
+    def _auth_form_headers(self) -> dict:
+        return {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": BASE_URL,
+            "Referer": LOGIN_PAGE,
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
+
+    def _session_is_valid(self, session: requests.Session) -> bool:
+        try:
+            self._get_json(
+                session,
+                SESSION_PROBE_URL,
+                f"{BASE_URL}/mijn-limburg",
+            )
+            return True
+        except Exception as err:
+            _LOGGER.debug("Opgeslagen sessie ongeldig: %s", err)
+            return False
+
+    def _finalize_session(
+        self, session: requests.Session, web_id=None, session_token: str | None = None
+    ) -> requests.Session:
+        if web_id is not None and session_token:
+            try:
+                switch = session.post(
+                    LOGIN_SWITCH_WEBID,
+                    data={"webId": web_id, "token": session_token},
+                    headers=self._auth_form_headers(),
+                    timeout=20,
+                )
+                if switch.status_code >= 400:
+                    _LOGGER.debug(
+                        "switch-webid HTTP %s — ga door op huidige sessie",
+                        switch.status_code,
+                    )
+            except requests.RequestException as err:
+                _LOGGER.debug("switch-webid overgeslagen: %s", err)
+
+        if not session.cookies:
+            _LOGGER.warning(
+                "Login leek te lukken maar er zijn geen sessiecookies; "
+                "api/v2-calls kunnen falen"
+            )
+        self._last_session = session
+        self.export_cookies()
+        return session
+
+    def complete_mfa(self, web_id, token: str, mfa_code: str) -> requests.Session:
+        """Finish login with the e-mail MFA code and return an authenticated session."""
+        session = self._new_session()
+        session.get(LOGIN_PAGE, allow_redirects=True, timeout=20)
+        resp = session.post(
+            LOGIN_MFA_VALIDATE,
+            data={
+                "webId": web_id,
+                "email": self._username,
+                "token": token,
+                "mfaCode": str(mfa_code).strip(),
+            },
+            headers=self._auth_form_headers(),
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"MFA mislukt (HTTP {resp.status_code})")
+        try:
+            data = resp.json()
+        except json.JSONDecodeError as err:
+            raise ValueError("Onverwacht MFA-antwoord van server") from err
+        if not isinstance(data, dict):
+            raise ValueError("Onverwacht MFA-antwoord van server")
+        if data.get("error"):
+            raise ValueError(f"MFA mislukt: {data['error']}")
+        return self._finalize_session(
+            session,
+            web_id=data.get("webId", web_id),
+            session_token=data.get("token") or token,
+        )
+
+    def _login(self) -> requests.Session:
+        """Log in via cookie reuse or /api/v2/account/wachtwoord-validate."""
+        if self._cookie_jar:
+            session = self._new_session()
+            self._apply_cookie_jar(session, self._cookie_jar)
+            if self._session_is_valid(session):
+                _LOGGER.debug("Hergebruik opgeslagen Limburg.net-sessie")
+                self._last_session = session
+                return session
+            _LOGGER.info("Opgeslagen Limburg.net-sessie verlopen — opnieuw inloggen")
+            self._cookie_jar = []
+
+        session = self._new_session()
         # Warm up cookies like the browser does.
         session.get(LOGIN_PAGE, allow_redirects=True, timeout=20)
 
@@ -350,15 +512,7 @@ class LimburgNetAPI:
                 "email": self._username,
                 "password": self._password,
             },
-            headers={
-                "Accept": "application/json, text/plain, */*",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": BASE_URL,
-                "Referer": LOGIN_PAGE,
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "same-origin",
-            },
+            headers=self._auth_form_headers(),
             timeout=20,
         )
         if resp.status_code != 200:
@@ -377,43 +531,17 @@ class LimburgNetAPI:
             raise ValueError(f"Login mislukt: {data['error']}")
 
         if data.get("mfaRequired"):
-            raise ValueError(
-                "Limburg.net vraagt een MFA-code per e-mail. "
-                "Automatische login ondersteunt MFA niet — "
-                "gebruik een account zonder MFA of enkel de publieke kalender."
+            raise MfaRequiredError(
+                web_id=data.get("webId"),
+                token=str(data.get("token") or ""),
+                mfa_info=str(data.get("mfaInfo") or ""),
             )
 
-        web_id = data.get("webId")
-        session_token = data.get("token")
-        if web_id is not None and session_token:
-            # Some account flows finalize the session via switch-webid.
-            try:
-                switch = session.post(
-                    f"{API_V2}/account/switch-webid",
-                    data={"webId": web_id, "token": session_token},
-                    headers={
-                        "Accept": "application/json, text/plain, */*",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Origin": BASE_URL,
-                        "Referer": LOGIN_PAGE,
-                    },
-                    timeout=20,
-                )
-                if switch.status_code >= 400:
-                    _LOGGER.debug(
-                        "switch-webid HTTP %s — ga door op validate-sessie",
-                        switch.status_code,
-                    )
-            except requests.RequestException as err:
-                _LOGGER.debug("switch-webid overgeslagen: %s", err)
-
-        # Successful validate should leave an authenticated cookie jar on the session.
-        if not session.cookies:
-            _LOGGER.warning(
-                "Login leek te lukken maar er zijn geen sessiecookies; "
-                "api/v2-calls kunnen falen"
-            )
-        return session
+        return self._finalize_session(
+            session,
+            web_id=data.get("webId"),
+            session_token=data.get("token"),
+        )
 
     def _haal_ledigingen_op(self, session: requests.Session, fractie: str) -> list:
         url = LEDIGINGEN_URL_TEMPLATE.format(fractie=fractie)

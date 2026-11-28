@@ -112,7 +112,7 @@ Entity IDs may vary slightly depending on Home Assistant slugification of the Du
 
 Existing installations can add or change the calendar address via **Settings → Devices & Services → Limburg.net → Configure**.
 
-**Note:** If Limburg.net requires an e-mail MFA code at login, automatic account polling cannot complete that step. Calendar sensors still work; for weights/saldo/quota use an account without MFA, or open an issue if you need MFA support.
+**MFA (v0.4.1+):** Limburg.net may e-mail a 6-digit code at login. Calendar sensors keep working. For weights/saldo/quota, submit the code once via **Developer Tools → Actions → `limburgnet.submit_mfa_code`**. The session cookies are stored so later refreshes usually skip MFA until the session expires.
 
 <img width="352" height="668" alt="image" src="https://github.com/user-attachments/assets/e3e6c16f-8259-4091-aabb-c36c6af1d983" />
 
