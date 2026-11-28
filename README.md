@@ -4,7 +4,7 @@
 
 Displays waste collection **calendar**, weights, and account data from [Limburg.net](https://limburg.net) / Mijn limburg.net as sensors (and a calendar entity) in Home Assistant.
 
-Account sensors (v0.2.1+) use the correct `/afvalbelasting/...` and `/saldo/...` API paths from limnet.js. Calendar support (v0.3.0+) uses the public Limburg.net afvalkalender API (no JWT).
+Account sensors (v0.4.0+) use Limburg.net's `/api/v2/...` endpoints with cookie-based login (`/api/v2/account/wachtwoord-validate`). Older `/api-proxy/login_check` auth no longer exists on limburg.net. Calendar support (v0.3.0+) uses the public afvalkalender API (no login); from v0.4.0 the calendar is still refreshed even if account login fails.
 
 ## Sensors
 
@@ -111,6 +111,8 @@ Entity IDs may vary slightly depending on Home Assistant slugification of the Du
 | Toevoeging | ❌ | Optional house number suffix |
 
 Existing installations can add or change the calendar address via **Settings → Devices & Services → Limburg.net → Configure**.
+
+**Note:** If Limburg.net requires an e-mail MFA code at login, automatic account polling cannot complete that step. Calendar sensors still work; for weights/saldo/quota use an account without MFA, or open an issue if you need MFA support.
 
 <img width="352" height="668" alt="image" src="https://github.com/user-attachments/assets/e3e6c16f-8259-4091-aabb-c36c6af1d983" />
 

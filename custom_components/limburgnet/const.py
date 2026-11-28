@@ -2,16 +2,22 @@
 
 DOMAIN = "limburgnet"
 
-BASE_URL    = "https://limburg.net"
-LOGIN_PAGE  = "https://limburg.net/inloggen"
-LOGIN_CHECK = "https://limburg.net/api-proxy/login_check"
-API_PROXY   = f"{BASE_URL}/api-proxy"
-PUBLIC_API  = f"{API_PROXY}/public"
+BASE_URL = "https://limburg.net"
+LOGIN_PAGE = f"{BASE_URL}/inloggen"
+
+# Auth + authorized data moved to /api/v2 (cookie session, no /api-proxy/login_check).
+API_V2 = f"{BASE_URL}/api/v2"
+LOGIN_VALIDATE = f"{API_V2}/account/wachtwoord-validate"
+LOGIN_MFA_VALIDATE = f"{API_V2}/account/mfa-validate"
+
+# Public calendar still served via the legacy api-proxy prefix.
+API_PROXY = f"{BASE_URL}/api-proxy"
+PUBLIC_API = f"{API_PROXY}/public"
 
 # Config keys — account
 # CONF_EMAIL / CONF_PASSWORD from homeassistant.const
 
-# Config keys — ophalingkalender (public API, no JWT)
+# Config keys — ophalingkalender (public API, no login)
 CONF_NIS_CODE = "nis_code"
 CONF_STRAAT_NUMMER = "straat_nummer"
 CONF_HUISNUMMER = "huisnummer"
@@ -24,7 +30,7 @@ FRACTIES = ["restfractie", "gft"]
 
 FRACTIE_NAMEN = {
     "restfractie": "Restfractie (Huisvuil)",
-    "gft":         "GFT (Groente, Fruit, Tuin)",
+    "gft": "GFT (Groente, Fruit, Tuin)",
 }
 
 # Kalender-fracties: API `category`/`title` → sensor slug
@@ -53,29 +59,25 @@ KALENDER_FRACTIE_ICONS = {
 # Months of calendar to fetch (current + next N-1)
 KALENDER_MONTHS_AHEAD = 3
 
-# Containerpark quota API
-RECYCLEPARK_QUOTA_URL = f"{API_PROXY}/recyclagepark/quotum/fracties"
-
-# Saldo / afvalbelasting — paths from limnet.js authorizedRequest()
-HUIDIG_SALDO_URL = f"{API_PROXY}/huidig-saldo"
-SALDO_BEWEGINGEN_URL = f"{API_PROXY}/saldo/bewegingen"
-SALDO_TIMELINE_URL = f"{API_PROXY}/saldo/bewegingen-timeline"
-SALDO_BEWEGINGEN_JAAR_URL = f"{API_PROXY}/saldo/bewegingen-per-jaar"
-OPENSTAAND_URL = f"{API_PROXY}/afvalbelasting/saldo/totaal-openstaand"
-KOHIER_ARTIKEL_URL = f"{API_PROXY}/afvalbelasting/kohier-artikel"
+# Authorized account endpoints (api/v2)
+RECYCLEPARK_QUOTA_URL = f"{API_V2}/recyclagepark/quotum/fracties"
+HUIDIG_SALDO_URL = f"{API_V2}/huidig-saldo"
+SALDO_BEWEGINGEN_URL = f"{API_V2}/saldo/bewegingen"
+SALDO_TIMELINE_URL = f"{API_V2}/saldo/bewegingen-timeline"
+SALDO_BEWEGINGEN_JAAR_URL = f"{API_V2}/saldo/bewegingen-per-jaar"
+OPENSTAAND_URL = f"{API_V2}/afvalbelasting/saldo/totaal-openstaand"
+KOHIER_ARTIKEL_URL = f"{API_V2}/afvalbelasting/kohier-artikel"
 # Detail endpoints need kohier/aanslag id:
 #   /afvalbelasting/kohier-artikel/{id}/aanslagbiljetten
 #   /afvalbelasting/kohier-artikel/{id}/saldo-directe-inning
 #   /afvalbelasting/aanslagbiljet/{id}
 
-# Park & slimmesorteerpunten
-PARKBEZOEK_HISTORIEK_URL = f"{API_PROXY}/parkbezoek-historiek"
-SLIMME_SORTEERPUNTEN_USER_URL = f"{API_PROXY}/slimme-sorteerpunten/user-extension"
-SLIMME_SORTEERPUNTEN_HISTORIEK_URL = f"{API_PROXY}/slimme-sorteerpunten/list-historiek-puntensaldo"
-SLIMME_SORTEERPUNTEN_ACTIES_URL = f"{API_PROXY}/slimme-sorteerpunten/list-acties"
-
-# Ophaling aan huis (optioneel)
-OPHALING_OVERZICHT_URL = f"{API_PROXY}/ophaling-aan-huis/overzicht/list"
+PARKBEZOEK_HISTORIEK_URL = f"{API_V2}/parkbezoek-historiek"
+SLIMME_SORTEERPUNTEN_USER_URL = f"{API_V2}/slimme-sorteerpunten/user-extension"
+SLIMME_SORTEERPUNTEN_HISTORIEK_URL = f"{API_V2}/slimme-sorteerpunten/list-historiek-puntensaldo"
+SLIMME_SORTEERPUNTEN_ACTIES_URL = f"{API_V2}/slimme-sorteerpunten/list-acties"
+OPHALING_OVERZICHT_URL = f"{API_V2}/ophaling-aan-huis/overzicht/list"
+LEDIGINGEN_URL_TEMPLATE = f"{API_V2}/container/ledigingen/{{fractie}}"
 
 SCAN_INTERVAL_HOURS = 6
 

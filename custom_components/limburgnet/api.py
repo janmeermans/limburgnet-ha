@@ -9,14 +9,15 @@ from urllib.parse import urlencode
 import requests
 
 from .const import (
-    API_PROXY,
+    API_V2,
     BASE_URL,
     HUIDIG_SALDO_URL,
     KALENDER_FRACTIE_SLUGS,
     KALENDER_MONTHS_AHEAD,
     KOHIER_ARTIKEL_URL,
-    LOGIN_CHECK,
+    LEDIGINGEN_URL_TEMPLATE,
     LOGIN_PAGE,
+    LOGIN_VALIDATE,
     OPHALING_OVERZICHT_URL,
     OPENSTAAND_URL,
     PARKBEZOEK_HISTORIEK_URL,
@@ -34,12 +35,12 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _api_headers(token: str, referer: str) -> dict:
+def _api_headers(referer: str) -> dict:
+    """Browser-like headers for api/v2 (auth is cookie-based)."""
     return {
         "User-Agent": USER_AGENT,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Authorization": f"Bearer {token}",
         "Referer": referer,
         "Origin": BASE_URL,
         "Sec-Fetch-Dest": "empty",
@@ -76,8 +77,10 @@ class LimburgNetAPI:
 
         Optioneel ook de publieke ophalingkalender ophalen wanneer
         `calendar_config` nis_code/straat_nummer/huisnummer bevat.
+
+        De publieke kalender wordt ook opgehaald wanneer login faalt, zodat
+        ophaalplanning blijft werken zonder account-API.
         """
-        token = self._login()
         resultaat: dict = {
             "ledigingen": {},
             "quota": [],
@@ -87,40 +90,6 @@ class LimburgNetAPI:
             "ophaling_overzicht": None,
             "kalender": None,
         }
-
-        from .const import FRACTIES
-
-        for fractie in FRACTIES:
-            try:
-                data = self._haal_ledigingen_op(token, fractie)
-                leging = self._parse_laatste_leging(data, fractie)
-                resultaat["ledigingen"][fractie] = leging
-                _LOGGER.debug(
-                    "✅ leging %s: %s kg op %s (%d in historie)",
-                    fractie,
-                    leging["gewicht_kg"],
-                    leging["datum"],
-                    len(leging.get("historie") or []),
-                )
-            except Exception as err:
-                _LOGGER.error("Fout bij ophalen leging %s: %s", fractie, err)
-                resultaat["ledigingen"][fractie] = None
-
-        try:
-            resultaat["quota"] = self._haal_quota_op(token)
-            _LOGGER.debug("✅ %d containerpark fracties opgehaald", len(resultaat["quota"]))
-        except Exception as err:
-            _LOGGER.error("Fout bij ophalen containerpark quota: %s", err)
-
-        resultaat["rekenstaat"] = self._haal_rekenstaat_blok(token)
-        resultaat["parkbezoeken"] = self._haal_parkbezoeken(token)
-        resultaat["slimme_sorteerpunten"] = self._haal_slimme_sorteerpunten(token)
-
-        try:
-            resultaat["ophaling_overzicht"] = self._haal_ophaling_overzicht(token)
-        except Exception as err:
-            _LOGGER.warning("Ophaling-overzicht niet beschikbaar: %s", err)
-            resultaat["ophaling_overzicht"] = None
 
         if calendar_config:
             try:
@@ -140,9 +109,55 @@ class LimburgNetAPI:
                 _LOGGER.warning("Kalender niet beschikbaar: %s", err)
                 resultaat["kalender"] = None
 
+        try:
+            session = self._login()
+        except ValueError:
+            # Propagate auth errors when there is also no calendar data.
+            if not resultaat.get("kalender"):
+                raise
+            _LOGGER.error(
+                "Account-login mislukt; publieke kalender is wel beschikbaar",
+                exc_info=True,
+            )
+            return resultaat
+
+        from .const import FRACTIES
+
+        for fractie in FRACTIES:
+            try:
+                data = self._haal_ledigingen_op(session, fractie)
+                leging = self._parse_laatste_leging(data, fractie)
+                resultaat["ledigingen"][fractie] = leging
+                _LOGGER.debug(
+                    "✅ leging %s: %s kg op %s (%d in historie)",
+                    fractie,
+                    leging["gewicht_kg"],
+                    leging["datum"],
+                    len(leging.get("historie") or []),
+                )
+            except Exception as err:
+                _LOGGER.error("Fout bij ophalen leging %s: %s", fractie, err)
+                resultaat["ledigingen"][fractie] = None
+
+        try:
+            resultaat["quota"] = self._haal_quota_op(session)
+            _LOGGER.debug("✅ %d containerpark fracties opgehaald", len(resultaat["quota"]))
+        except Exception as err:
+            _LOGGER.error("Fout bij ophalen containerpark quota: %s", err)
+
+        resultaat["rekenstaat"] = self._haal_rekenstaat_blok(session)
+        resultaat["parkbezoeken"] = self._haal_parkbezoeken(session)
+        resultaat["slimme_sorteerpunten"] = self._haal_slimme_sorteerpunten(session)
+
+        try:
+            resultaat["ophaling_overzicht"] = self._haal_ophaling_overzicht(session)
+        except Exception as err:
+            _LOGGER.warning("Ophaling-overzicht niet beschikbaar: %s", err)
+            resultaat["ophaling_overzicht"] = None
+
         return resultaat
 
-    def _haal_rekenstaat_blok(self, token: str) -> dict:
+    def _haal_rekenstaat_blok(self, session: requests.Session) -> dict:
         blok: dict = {
             "openstaand": None,
             "huidig_saldo": None,
@@ -155,35 +170,35 @@ class LimburgNetAPI:
         }
         try:
             blok["openstaand"] = self._parse_openstaand(
-                self._get_json(token, OPENSTAAND_URL, f"{BASE_URL}/mijn-limburg/betalingen")
+                self._get_json(session, OPENSTAAND_URL, f"{BASE_URL}/mijn-limburg/betalingen")
             )
         except Exception as err:
             _LOGGER.warning("totaal-openstaand mislukt: %s", err)
 
         try:
             blok["huidig_saldo"] = self._parse_huidig_saldo(
-                self._get_json(token, HUIDIG_SALDO_URL, f"{BASE_URL}/mijn-limburg/betalingen")
+                self._get_json(session, HUIDIG_SALDO_URL, f"{BASE_URL}/mijn-limburg/betalingen")
             )
         except Exception as err:
             _LOGGER.warning("huidig-saldo mislukt: %s", err)
 
         try:
             blok["bewegingen"] = self._parse_bewegingen(
-                self._get_json(token, SALDO_BEWEGINGEN_URL, f"{BASE_URL}/mijn-limburg/betalingen")
+                self._get_json(session, SALDO_BEWEGINGEN_URL, f"{BASE_URL}/mijn-limburg/betalingen")
             )
         except Exception as err:
             _LOGGER.warning("bewegingen mislukt: %s", err)
 
         try:
             blok["timeline"] = self._parse_bewegingen(
-                self._get_json(token, SALDO_TIMELINE_URL, f"{BASE_URL}/mijn-limburg/betalingen")
+                self._get_json(session, SALDO_TIMELINE_URL, f"{BASE_URL}/mijn-limburg/betalingen")
             )
         except Exception as err:
             _LOGGER.warning("bewegingen-timeline mislukt: %s", err)
 
         try:
             blok["kohier"] = self._parse_kohier(
-                self._get_json(token, KOHIER_ARTIKEL_URL, f"{BASE_URL}/mijn-limburg/afvalbelasting")
+                self._get_json(session, KOHIER_ARTIKEL_URL, f"{BASE_URL}/mijn-limburg/afvalbelasting")
             )
         except Exception as err:
             _LOGGER.warning("kohier-artikel mislukt: %s", err)
@@ -198,8 +213,8 @@ class LimburgNetAPI:
         if kohier_id is not None:
             try:
                 list_data = self._get_json(
-                    token,
-                    f"{API_PROXY}/afvalbelasting/kohier-artikel/{kohier_id}/aanslagbiljetten",
+                    session,
+                    f"{API_V2}/afvalbelasting/kohier-artikel/{kohier_id}/aanslagbiljetten",
                     f"{BASE_URL}/mijn-limburg/afvalbelasting",
                 )
                 blok["aanslagbiljetten"] = self._parse_aanslagbiljetten(list_data)
@@ -208,8 +223,8 @@ class LimburgNetAPI:
                 if detail_id is not None:
                     try:
                         detail = self._get_json(
-                            token,
-                            f"{API_PROXY}/afvalbelasting/aanslagbiljet/{detail_id}",
+                            session,
+                            f"{API_V2}/afvalbelasting/aanslagbiljet/{detail_id}",
                             f"{BASE_URL}/mijn-limburg/afvalbelasting",
                         )
                         blok["aanslagbiljetten"]["detail"] = self._parse_aanslag_detail(detail)
@@ -221,8 +236,8 @@ class LimburgNetAPI:
             try:
                 blok["directe_inning"] = self._parse_directe_inning(
                     self._get_json(
-                        token,
-                        f"{API_PROXY}/afvalbelasting/kohier-artikel/{kohier_id}/saldo-directe-inning",
+                        session,
+                        f"{API_V2}/afvalbelasting/kohier-artikel/{kohier_id}/saldo-directe-inning",
                         f"{BASE_URL}/mijn-limburg/afvalbelasting",
                     )
                 )
@@ -233,7 +248,7 @@ class LimburgNetAPI:
 
         try:
             jaar_data = self._get_json(
-                token, SALDO_BEWEGINGEN_JAAR_URL, f"{BASE_URL}/mijn-limburg/betalingen"
+                session, SALDO_BEWEGINGEN_JAAR_URL, f"{BASE_URL}/mijn-limburg/betalingen"
             )
             if isinstance(jaar_data, list):
                 blok["bewegingen_per_jaar"] = jaar_data[:20]
@@ -244,19 +259,19 @@ class LimburgNetAPI:
 
         return blok
 
-    def _haal_parkbezoeken(self, token: str) -> dict:
+    def _haal_parkbezoeken(self, session: requests.Session) -> dict:
         try:
-            data = self._get_json(token, PARKBEZOEK_HISTORIEK_URL, f"{BASE_URL}/mijn-limburg/historiek-parkbezoeken")
+            data = self._get_json(session, PARKBEZOEK_HISTORIEK_URL, f"{BASE_URL}/mijn-limburg/historiek-parkbezoeken")
             return self._parse_parkbezoeken(data)
         except Exception as err:
             _LOGGER.warning("parkbezoek-historiek mislukt: %s", err)
             return {"recente": [], "laatste": None, "kosten_dit_jaar": 0.0}
 
-    def _haal_slimme_sorteerpunten(self, token: str) -> dict:
+    def _haal_slimme_sorteerpunten(self, session: requests.Session) -> dict:
         out: dict = {"saldo": None, "historiek": [], "acties": [], "raw_user": None}
         try:
             user = self._get_json(
-                token, SLIMME_SORTEERPUNTEN_USER_URL, f"{BASE_URL}/mijn-limburg/slimmesorteerpunten/saldo-en-transacties"
+                session, SLIMME_SORTEERPUNTEN_USER_URL, f"{BASE_URL}/mijn-limburg/slimmesorteerpunten/saldo-en-transacties"
             )
             out["raw_user"] = user if isinstance(user, dict) else None
             out["saldo"] = self._parse_punten_saldo(user)
@@ -267,7 +282,7 @@ class LimburgNetAPI:
             year = datetime.now().year
             params = urlencode({"dateFrom": f"{year}-01-01", "dateTo": f"{year}-12-31"})
             hist = self._get_json(
-                token,
+                session,
                 f"{SLIMME_SORTEERPUNTEN_HISTORIEK_URL}?{params}",
                 f"{BASE_URL}/mijn-limburg/slimmesorteerpunten/saldo-en-transacties",
             )
@@ -277,7 +292,7 @@ class LimburgNetAPI:
 
         try:
             acties = self._get_json(
-                token, SLIMME_SORTEERPUNTEN_ACTIES_URL, f"{BASE_URL}/mijn-limburg/slimmesorteerpunten/mijn-acties"
+                session, SLIMME_SORTEERPUNTEN_ACTIES_URL, f"{BASE_URL}/mijn-limburg/slimmesorteerpunten/mijn-acties"
             )
             out["acties"] = acties if isinstance(acties, list) else (acties.get("acties") if isinstance(acties, dict) else []) or []
         except Exception as err:
@@ -285,8 +300,8 @@ class LimburgNetAPI:
 
         return out
 
-    def _haal_ophaling_overzicht(self, token: str):
-        data = self._get_json(token, OPHALING_OVERZICHT_URL, f"{BASE_URL}/mijn-limburg/ophaling-aan-huis-overview")
+    def _haal_ophaling_overzicht(self, session: requests.Session):
+        data = self._get_json(session, OPHALING_OVERZICHT_URL, f"{BASE_URL}/mijn-limburg/ophaling-aan-huis-overview")
         if isinstance(data, list):
             return data[:20]
         if isinstance(data, dict):
@@ -296,19 +311,29 @@ class LimburgNetAPI:
             return data
         return None
 
-    def _get_json(self, token: str, url: str, referer: str):
-        resp = requests.get(url, headers=_api_headers(token, referer), timeout=20, allow_redirects=True)
-        if resp.status_code == 401:
-            raise ValueError("Token verlopen")
+    def _get_json(self, session: requests.Session, url: str, referer: str):
+        resp = session.get(
+            url,
+            headers=_api_headers(referer),
+            timeout=20,
+            allow_redirects=True,
+        )
+        if resp.status_code in (401, 403):
+            raise ValueError("Sessie verlopen of geen toegang — opnieuw inloggen")
         if resp.status_code == 404:
             raise ValueError(f"Endpoint niet gevonden: {url}")
         resp.raise_for_status()
         try:
-            return resp.json()
+            data = resp.json()
         except json.JSONDecodeError as err:
             raise ValueError(f"Ongeldig JSON van {url}") from err
+        # Unauthenticated api/v2 calls often return HTTP 200 with this gateway payload.
+        if isinstance(data, dict) and data.get("error") == "Forwarding failed":
+            raise ValueError("Niet ingelogd of sessie verlopen (Forwarding failed)")
+        return data
 
-    def _login(self) -> str:
+    def _login(self) -> requests.Session:
+        """Log in via /api/v2/account/wachtwoord-validate (cookie session)."""
         session = requests.Session()
         session.headers.update({
             "User-Agent": USER_AGENT,
@@ -316,44 +341,83 @@ class LimburgNetAPI:
             "Accept-Language": "nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7",
             "Accept-Encoding": "gzip, deflate, br, zstd",
         })
+        # Warm up cookies like the browser does.
         session.get(LOGIN_PAGE, allow_redirects=True, timeout=20)
-        session.headers.update({
-            "Accept": "application/json, text/plain, */*",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Origin": BASE_URL,
-            "Referer": LOGIN_PAGE,
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-origin",
-            "Sec-Ch-Ua": '"Chromium";v="148", "Google Chrome";v="148", "Not/A)Brand";v="99"',
-            "Sec-Ch-Ua-Mobile": "?0",
-            "Sec-Ch-Ua-Platform": '"Windows"',
-            "Priority": "u=1, i",
-        })
-        resp = session.post(LOGIN_CHECK, data={
-            "useAuthenticator": "1",
-            "email": self._username,
-            "password": self._password,
-        }, timeout=20)
+
+        resp = session.post(
+            LOGIN_VALIDATE,
+            data={
+                "email": self._username,
+                "password": self._password,
+            },
+            headers={
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": BASE_URL,
+                "Referer": LOGIN_PAGE,
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            timeout=20,
+        )
         if resp.status_code != 200:
-            raise ValueError(f"Login mislukt (HTTP {resp.status_code}): controleer je e-mail en wachtwoord")
+            raise ValueError(
+                f"Login mislukt (HTTP {resp.status_code}): controleer je e-mail en wachtwoord"
+            )
         try:
             data = resp.json()
         except json.JSONDecodeError as err:
             raise ValueError("Onverwacht antwoord van server") from err
-        token = (
-            data.get("token")
-            or (data.get("data") or {}).get("jwtToken")
-            or data.get("jwtToken")
-            or ""
-        )
-        if not token:
-            raise ValueError("Geen token ontvangen — controleer je inloggegevens")
-        return token
 
-    def _haal_ledigingen_op(self, token: str, fractie: str) -> list:
-        url = f"{BASE_URL}/api-proxy/container/ledigingen/{fractie}"
-        data = self._get_json(token, url, f"{BASE_URL}/mijn-limburg/huis-aan-huis-ophalingen")
+        if not isinstance(data, dict):
+            raise ValueError("Onverwacht antwoord van server")
+
+        if data.get("error"):
+            raise ValueError(f"Login mislukt: {data['error']}")
+
+        if data.get("mfaRequired"):
+            raise ValueError(
+                "Limburg.net vraagt een MFA-code per e-mail. "
+                "Automatische login ondersteunt MFA niet — "
+                "gebruik een account zonder MFA of enkel de publieke kalender."
+            )
+
+        web_id = data.get("webId")
+        session_token = data.get("token")
+        if web_id is not None and session_token:
+            # Some account flows finalize the session via switch-webid.
+            try:
+                switch = session.post(
+                    f"{API_V2}/account/switch-webid",
+                    data={"webId": web_id, "token": session_token},
+                    headers={
+                        "Accept": "application/json, text/plain, */*",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Origin": BASE_URL,
+                        "Referer": LOGIN_PAGE,
+                    },
+                    timeout=20,
+                )
+                if switch.status_code >= 400:
+                    _LOGGER.debug(
+                        "switch-webid HTTP %s — ga door op validate-sessie",
+                        switch.status_code,
+                    )
+            except requests.RequestException as err:
+                _LOGGER.debug("switch-webid overgeslagen: %s", err)
+
+        # Successful validate should leave an authenticated cookie jar on the session.
+        if not session.cookies:
+            _LOGGER.warning(
+                "Login leek te lukken maar er zijn geen sessiecookies; "
+                "api/v2-calls kunnen falen"
+            )
+        return session
+
+    def _haal_ledigingen_op(self, session: requests.Session, fractie: str) -> list:
+        url = LEDIGINGEN_URL_TEMPLATE.format(fractie=fractie)
+        data = self._get_json(session, url, f"{BASE_URL}/mijn-limburg/huis-aan-huis-ophalingen")
         return data
 
     def _extract_ledigingen_lijst(self, data: list | dict, fractie: str) -> list:
@@ -413,8 +477,8 @@ class LimburgNetAPI:
         laatste["historie"] = historie
         return laatste
 
-    def _haal_quota_op(self, token: str) -> list[dict]:
-        data = self._get_json(token, RECYCLEPARK_QUOTA_URL, f"{BASE_URL}/mijn-limburg/quota")
+    def _haal_quota_op(self, session: requests.Session) -> list[dict]:
+        data = self._get_json(session, RECYCLEPARK_QUOTA_URL, f"{BASE_URL}/mijn-limburg/quota")
         resultaat = []
         for item in (data if isinstance(data, list) else []):
             try:
