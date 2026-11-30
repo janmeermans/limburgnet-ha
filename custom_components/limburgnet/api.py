@@ -491,7 +491,13 @@ class LimburgNetAPI:
         )
 
     def _login(self) -> requests.Session:
-        """Log in via cookie reuse or /api/v2/account/wachtwoord-validate."""
+        """Log in via cookie reuse or /api/v2/account/wachtwoord-validate.
+
+        Password login may raise ``MfaRequiredError`` (and Limburg.net e-mails a
+        code). Callers must not retry password login on every poll — that floods
+        the mailbox. Prefer persisted cookies; only password-login when starting
+        a new MFA challenge (first expiry / explicit submit_mfa_code).
+        """
         if self._cookie_jar:
             session = self._new_session()
             self._apply_cookie_jar(session, self._cookie_jar)
@@ -506,6 +512,7 @@ class LimburgNetAPI:
         # Warm up cookies like the browser does.
         session.get(LOGIN_PAGE, allow_redirects=True, timeout=20)
 
+        _LOGGER.info("Limburg.net password-login (kan MFA-mail triggeren)")
         resp = session.post(
             LOGIN_VALIDATE,
             data={

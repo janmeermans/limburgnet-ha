@@ -104,11 +104,43 @@ class LimburgNetCoordinator(DataUpdateCoordinator):
             notification_id=MFA_NOTIFICATION_ID,
         )
 
+    def _empty_account_payload(self, kalender: dict | None = None) -> dict:
+        """Calendar-only payload while account login/MFA is blocked."""
+        return {
+            "ledigingen": {},
+            "quota": [],
+            "rekenstaat": {},
+            "parkbezoeken": {},
+            "slimme_sorteerpunten": {},
+            "ophaling_overzicht": None,
+            "kalender": kalender,
+            "mfa_required": True,
+        }
+
+    async def _async_fetch_calendar(self, cal: dict[str, str] | None) -> dict | None:
+        if not cal:
+            return None
+        try:
+            return await self.hass.async_add_executor_job(
+                haal_kalender_events,
+                str(cal["nis_code"]),
+                str(cal["straat_nummer"]),
+                str(cal["huisnummer"]),
+                str(cal.get("toevoeging") or ""),
+                KALENDER_MONTHS_AHEAD,
+            )
+        except Exception as cal_err:
+            raise UpdateFailed(f"Kalender mislukt: {cal_err}") from cal_err
+
     async def async_submit_mfa_code(self, code: str) -> None:
-        """Complete a pending MFA challenge and refresh data."""
+        """Complete a pending MFA challenge and refresh data.
+
+        If no challenge is stored yet, password-login once (sends one e-mail)
+        and ask the user to call again with that new code — never consume an
+        old mailbox code against a freshly issued challenge.
+        """
         pending = self._pending_mfa
         if not pending or not pending.get("token"):
-            # Start a fresh password login to (re)trigger the MFA e-mail.
             try:
                 await self.hass.async_add_executor_job(self.api._login)
             except MfaRequiredError as err:
@@ -118,26 +150,68 @@ class LimburgNetCoordinator(DataUpdateCoordinator):
                     "mfa_info": err.mfa_info,
                 }
                 await self._async_save_session(pending_mfa=pending)
-            else:
-                raise ValueError("Er is geen MFA-uitdaging open — login lukte zonder MFA.")
+                self._notify_mfa_required(err.mfa_info)
+                raise ValueError(
+                    "Er is een nieuwe MFA-code per e-mail verstuurd. "
+                    "Roep limburgnet.submit_mfa_code opnieuw aan met die nieuwe code "
+                    "(niet met een oudere mail)."
+                ) from err
+            cookies = self.api.export_cookies()
+            await self._async_save_session(cookies=cookies, clear_pending=True)
+            persistent_notification.async_dismiss(self.hass, MFA_NOTIFICATION_ID)
+            _LOGGER.info(
+                "Limburg.net login zonder MFA — sessie opgeslagen (%s cookies)",
+                len(cookies),
+            )
+            await self.async_request_refresh()
+            return
 
-        session = await self.hass.async_add_executor_job(
-            self.api.complete_mfa,
-            pending.get("web_id"),
-            pending.get("token"),
-            code,
-        )
+        try:
+            await self.hass.async_add_executor_job(
+                self.api.complete_mfa,
+                pending.get("web_id"),
+                pending.get("token"),
+                code,
+            )
+        except ValueError as err:
+            # Challenge likely expired (codes are ~5 min). Request one fresh e-mail.
+            _LOGGER.warning("MFA mislukt (%s) — vraag nieuwe code aan", err)
+            try:
+                await self.hass.async_add_executor_job(self.api._login)
+            except MfaRequiredError as mfa_err:
+                await self._async_save_session(
+                    pending_mfa={
+                        "web_id": mfa_err.web_id,
+                        "token": mfa_err.token,
+                        "mfa_info": mfa_err.mfa_info,
+                    }
+                )
+                self._notify_mfa_required(mfa_err.mfa_info)
+                raise ValueError(
+                    f"MFA mislukt ({err}). Er is een nieuwe code per e-mail verstuurd — "
+                    "roep de service opnieuw aan met die code."
+                ) from err
+            raise
+
         cookies = self.api.export_cookies()
         await self._async_save_session(cookies=cookies, clear_pending=True)
         persistent_notification.async_dismiss(self.hass, MFA_NOTIFICATION_ID)
         _LOGGER.info("Limburg.net MFA voltooid — sessie opgeslagen (%s cookies)", len(cookies))
-        # Drop unused local; refresh pulls account data with the new session.
-        _ = session
         await self.async_request_refresh()
 
     async def _async_update_data(self) -> dict:
         """Haal alle data op — wordt automatisch aangeroepen door HA."""
         cal = calendar_config_from_entry(self.entry)
+
+        # While MFA is pending, never password-login again: each wachtwoord-validate
+        # call e-mails a new 5-minute code and floods the mailbox every scan interval.
+        if self._pending_mfa and self._pending_mfa.get("token"):
+            _LOGGER.debug(
+                "Limburg.net MFA nog open — sla account-login over, enkel kalender"
+            )
+            self._notify_mfa_required(str(self._pending_mfa.get("mfa_info") or ""))
+            return self._empty_account_payload(await self._async_fetch_calendar(cal))
+
         try:
             data = await self.hass.async_add_executor_job(
                 self.api.haal_alle_data_op, cal
@@ -151,34 +225,12 @@ class LimburgNetCoordinator(DataUpdateCoordinator):
                 }
             )
             self._notify_mfa_required(err.mfa_info)
-            # Keep calendar available while waiting for the MFA code.
-            if err.calendar or cal:
-                kalender = err.calendar
-                if kalender is None and cal:
-                    try:
-                        kalender = await self.hass.async_add_executor_job(
-                            haal_kalender_events,
-                            str(cal["nis_code"]),
-                            str(cal["straat_nummer"]),
-                            str(cal["huisnummer"]),
-                            str(cal.get("toevoeging") or ""),
-                            KALENDER_MONTHS_AHEAD,
-                        )
-                    except Exception as cal_err:
-                        raise UpdateFailed(
-                            f"MFA vereist en kalender mislukt: {cal_err}"
-                        ) from cal_err
-                return {
-                    "ledigingen": {},
-                    "quota": [],
-                    "rekenstaat": {},
-                    "parkbezoeken": {},
-                    "slimme_sorteerpunten": {},
-                    "ophaling_overzicht": None,
-                    "kalender": kalender,
-                    "mfa_required": True,
-                }
-            raise UpdateFailed(str(err)) from err
+            kalender = err.calendar
+            if kalender is None and cal:
+                kalender = await self._async_fetch_calendar(cal)
+            if kalender is None and not cal:
+                raise UpdateFailed(str(err)) from err
+            return self._empty_account_payload(kalender)
         except ValueError as err:
             raise UpdateFailed(f"Fout bij ophalen data: {err}") from err
         except Exception as err:
